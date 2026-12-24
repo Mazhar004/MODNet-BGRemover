@@ -2,21 +2,32 @@
 
 from __future__ import annotations
 
-import io
 import re
+import secrets
 import tempfile
+import time
 import zipfile
 from pathlib import Path
 
-from flask import Blueprint, current_app, jsonify, render_template, request, send_file
+from flask import (
+    Blueprint,
+    Response,
+    current_app,
+    jsonify,
+    render_template,
+    request,
+    send_file,
+    session,
+)
 from werkzeug.utils import secure_filename
 
 from .. import __version__
 from ..compositing import OUTPUT_MODES
-from ..device import available_devices, resolve_device
-from ..errors import BGRemoverError, JobNotFoundError, MediaTooLargeError
+from ..device import DEVICE_PREFERENCES, available_devices, resolve_device
+from ..errors import BGRemoverError, JobNotFoundError, MediaTooLargeError, WeightsError
 from ..media import IMAGE_FORMATS, VIDEO_FORMATS, load_image, sniff
 from ..pipeline import ProcessOptions
+from ..weights import WEIGHTS
 
 pages = Blueprint("pages", __name__)
 api = Blueprint("api", __name__)
@@ -30,9 +41,26 @@ def _state():
     return current_app.extensions["modnet"]
 
 
+def _job_response(job):
+    payload = job.to_dict()
+    if payload["status"] == "done":
+        # A relative lifetime also works when the browser and server clocks differ.
+        age = time.time() - job.finished_at if job.finished_at else 0
+        payload["expires_in"] = max(0, _state()["settings"].job_ttl_seconds - age)
+    return jsonify(payload)
+
+
+def _owner() -> str:
+    # Establish the cookie on page load so parallel first uploads share it.
+    if "owner" not in session:
+        session["owner"] = secrets.token_urlsafe(24)
+    return session["owner"]
+
+
 @pages.route("/")
 def index():
-    return render_template("index.html")
+    _owner()
+    return render_template("index.html", settings=_state()["settings"])
 
 
 @pages.route("/health")
@@ -52,10 +80,37 @@ def capabilities():
         formats={"image": sorted(IMAGE_FORMATS), "video": sorted(VIDEO_FORMATS)},
         limits={
             "max_image_mb": settings.max_image_mb,
+            "max_image_pixels": settings.max_image_pixels,
             "max_video_mb": settings.max_video_mb,
             "max_video_seconds": settings.max_video_seconds,
+            "job_ttl_seconds": settings.job_ttl_seconds,
         },
     )
+
+
+@api.get("/models/<key>")
+def model(key: str):
+    """Only expose converted tensor data for the two verified public models."""
+    from ..browser_weights import browser_weights
+
+    if key not in WEIGHTS:
+        return jsonify(error="Unknown model."), 404
+
+    state = _state()
+    cache = state["browser_weights"]
+    # Deduplicate first-use conversion, even across simultaneous tabs.
+    with state["export_lock"]:
+        if key not in cache:
+            try:
+                cache[key] = browser_weights(state["settings"], key)
+            except WeightsError:
+                current_app.logger.exception("Could not prepare the browser model")
+                return jsonify(error="Model unavailable. Check the server's model cache."), 503
+    response = Response(cache[key], mimetype="application/octet-stream")
+    response.cache_control.private = True
+    response.cache_control.no_cache = True
+    response.set_etag(f"webgl-v1-{WEIGHTS[key].sha256}")
+    return response.make_conditional(request)
 
 
 _HEX_COLOR = re.compile(r"^#(?P<r>[0-9a-fA-F]{2})(?P<g>[0-9a-fA-F]{2})(?P<b>[0-9a-fA-F]{2})$")
@@ -71,11 +126,14 @@ def _parse_color(raw: str) -> tuple[int, int, int]:
 def _display_stem(filename: str) -> str:
     """A safe stem for the download name. Never used as a path."""
     cleaned = secure_filename(filename or "output")
-    return Path(cleaned).stem or "output"
+    return Path(cleaned).stem[:120] or "output"
 
 
 def _read_options() -> ProcessOptions:
     form = request.form
+    device = form.get("device", "auto")
+    if device not in DEVICE_PREFERENCES:
+        raise BadRequest("Unknown processing device.")
     mode = form.get("mode", "transparent")
     if mode not in OUTPUT_MODES:
         raise BadRequest(f"Unknown mode {mode!r}. Valid: {list(OUTPUT_MODES)}")
@@ -93,87 +151,146 @@ def _read_options() -> ProcessOptions:
         if upload is None:
             raise BadRequest("mode 'image' requires a background file")
         settings = _state()["settings"]
-        background = load_image(upload.read(), max_pixels=settings.max_image_pixels)
+        raw = upload.read(settings.max_image_bytes + 1)
+        if len(raw) > settings.max_image_bytes:
+            raise MediaTooLargeError(f"Background exceeds the {settings.max_image_mb} MB limit.")
+        if sniff(raw).kind != "image":
+            raise BadRequest("Choose a still image for the background.")
+        background = load_image(raw, max_pixels=settings.max_image_pixels)
 
     return ProcessOptions(
         mode=mode,
         color=_parse_color(form.get("color", "#ffffff")),
         background=background,
         blur_radius=blur,
-        device=form.get("device", "auto"),
+        device=device,
     )
 
 
 @api.route("/jobs", methods=["POST"])
 def create_job():
-    upload = request.files.get("file")
-    if upload is None or not upload.filename:
-        raise BadRequest("No file was uploaded under the field name 'file'.")
-
-    options = _read_options()
-    data = upload.read()
-    info = sniff(data)
-
     state = _state()
     settings, pipeline, registry = state["settings"], state["pipeline"], state["registry"]
-    stem = _display_stem(upload.filename)
+    slots = state["slots"]
+    if not slots.acquire(blocking=False):
+        return jsonify(error="The queue is full. Try again shortly."), 429, {"Retry-After": "3"}
 
-    if info.kind == "image":
-        if len(data) > settings.max_image_bytes:
-            raise MediaTooLargeError(f"Image exceeds the {settings.max_image_mb}MB limit.")
-        runner = pipeline.image_job(data, options, stem)
-    else:
-        if len(data) > settings.max_video_bytes:
-            raise MediaTooLargeError(f"Video exceeds the {settings.max_video_mb}MB limit.")
-        scratch_dir = Path(settings.data_dir) / "uploads"
-        scratch_dir.mkdir(parents=True, exist_ok=True)
-        scratch = Path(tempfile.mkdtemp(dir=scratch_dir)) / f"source.{info.format}"
-        scratch.write_bytes(data)
-        runner = pipeline.video_job(scratch, options, stem)
+    scratch = None
 
-    registry.reap()
-    job = registry.submit(runner, kind=info.kind, filename=upload.filename)
-    return jsonify(job.to_dict()), 202
+    def release():
+        try:
+            if scratch:
+                scratch.cleanup()
+        finally:
+            slots.release()
+
+    try:
+        upload = request.files.get("file")
+        if upload is None or not upload.filename:
+            raise BadRequest("Choose an image or video.")
+        options = _read_options()
+        data = upload.read()
+        info = sniff(data)
+        stem = _display_stem(upload.filename)
+        if info.kind == "image":
+            if len(data) > settings.max_image_bytes:
+                raise MediaTooLargeError(f"Image exceeds the {settings.max_image_mb} MB limit.")
+            runner = pipeline.image_job(data, options, stem)
+        else:
+            if len(data) > settings.max_video_bytes:
+                raise MediaTooLargeError(f"Video exceeds the {settings.max_video_mb} MB limit.")
+            scratch = tempfile.TemporaryDirectory(dir=settings.data_dir)
+            source = Path(scratch.name) / f"source.{info.format}"
+            source.write_bytes(data)
+            runner = pipeline.video_job(source, options, stem)
+
+        job = registry.submit(
+            runner,
+            kind=info.kind,
+            filename=upload.filename[:255],
+            owner=_owner(),
+            on_finish=release,
+        )
+    except Exception:
+        release()
+        raise
+    return _job_response(job), 202
 
 
 @api.route("/jobs/<job_id>")
 def job_status(job_id: str):
-    return jsonify(_state()["registry"].get(job_id).to_dict())
+    return _job_response(_state()["registry"].get(job_id, owner=_owner()))
 
 
 @api.route("/jobs/<job_id>", methods=["DELETE"])
 def job_cancel(job_id: str):
-    return jsonify(_state()["registry"].cancel(job_id).to_dict())
+    registry = _state()["registry"]
+    if request.args.get("discard") == "1":
+        registry.discard(job_id, owner=_owner())
+        return "", 204
+    return jsonify(registry.cancel(job_id, owner=_owner()).to_dict())
 
 
 @api.route("/jobs/<job_id>/result")
 def job_result(job_id: str):
-    job = _state()["registry"].get(job_id)
-    if job.status != "done" or job.result_path is None:
+    job = _state()["registry"].get(job_id, owner=_owner())
+    if job.status != "done" or not job.result_path:
         raise JobNotFoundError("Result is not ready.")
-    return send_file(job.result_path, as_attachment=True, download_name=job.result_name)
+    try:
+        return send_file(job.result_path, as_attachment=True, download_name=job.result_name)
+    except FileNotFoundError as exc:
+        raise JobNotFoundError("Result expired.") from exc
 
 
 @api.route("/jobs/zip", methods=["POST"])
 def jobs_zip():
-    ids = (request.get_json(silent=True) or {}).get("ids") or []
-    if not ids:
-        raise BadRequest("Provide a non-empty 'ids' list.")
+    request.max_content_length = min(request.max_content_length, 16 * 1024)
+    payload = request.get_json(silent=True)
+    ids = payload.get("ids") if isinstance(payload, dict) else None
+    if (
+        not isinstance(ids, list)
+        or not 1 <= len(ids) <= 100
+        or not all(isinstance(value, str) and 1 <= len(value) <= 64 for value in ids)
+    ):
+        raise BadRequest("Select between 1 and 100 results.")
 
-    registry = _state()["registry"]
-    buffer = io.BytesIO()
-    written = 0
-    with zipfile.ZipFile(buffer, "w", zipfile.ZIP_DEFLATED) as archive:
-        for index, job_id in enumerate(ids):
-            job = registry.get(job_id)
-            if job.status == "done" and job.result_path:
-                archive.write(job.result_path, arcname=f"{index + 1:02d}-{job.result_name}")
-                written += 1
+    state = _state()
+    owner = _owner()
+    jobs = [state["registry"].get(key, owner=owner) for key in dict.fromkeys(ids)]
+    if any(job.status != "done" or not job.result_path for job in jobs):
+        raise BadRequest("Wait for the selected jobs to finish.")
 
-    if not written:
-        raise BadRequest("None of those jobs have finished.")
+    if not state["archives"].acquire(blocking=False):
+        return jsonify(error="Another ZIP is downloading. Try again shortly."), 429
+    try:
+        response = _archive(jobs)
+    except Exception:
+        state["archives"].release()
+        raise
+    response.direct_passthrough = False
+    response.call_on_close(state["archives"].release)
+    return response
 
-    buffer.seek(0)
-    return send_file(
-        buffer, mimetype="application/zip", as_attachment=True, download_name="backgrounds.zip"
-    )
+
+def _archive(jobs):
+    # PNGs and video are already compressed. Spill to a private temp file so
+    # building an archive does not require a second copy of the batch in RAM.
+    buffer = tempfile.SpooledTemporaryFile(max_size=8 * 1024**2)
+    try:
+        total = 0
+        with zipfile.ZipFile(buffer, "w") as archive:
+            for index, job in enumerate(jobs, 1):
+                total += job.result_path.stat().st_size
+                if total > 512 * 1024**2:
+                    raise MediaTooLargeError("ZIP exceeds 512 MB. Download files individually.")
+                archive.write(job.result_path, arcname=f"{index:02d}-{job.result_name}")
+        buffer.seek(0)
+        return send_file(
+            buffer, mimetype="application/zip", as_attachment=True, download_name="backgrounds.zip"
+        )
+    except FileNotFoundError as exc:
+        buffer.close()
+        raise JobNotFoundError("One of the results expired.") from exc
+    except Exception:
+        buffer.close()
+        raise

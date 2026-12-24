@@ -5,7 +5,7 @@ on:
     branches: [main]
   pull_request:
   schedule:
-    # Weekly. This is what catches a CVE published against a pin we already have.
+    # Audit already-pinned packages against newly published advisories.
     - cron: "17 6 * * 1"
 
 permissions:
@@ -15,79 +15,114 @@ jobs:
   lint:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.12"
-      - run: pip install ruff==0.16.8
+      - run: python -m pip install ruff==0.17.8
       - run: ruff check modnet_bg tests
       - run: ruff format --check modnet_bg tests
+      - name: Check pinned browser libraries and reproduce the served files
+        run: |
+          npm ci --ignore-scripts
+          npm audit
+          npm run build
+          git diff --exit-code -- modnet_bg/web/static/vendor
 
   test:
     runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        python-version: ["3.12", "3.13"]
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          python-version: "3.12"
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: ${{ matrix.python-version }}
           cache: pip
-      # CPU wheels only: the runner has no GPU and the CUDA wheel is ~2.5GB.
-      - name: Upgrade build tooling
-        # The runner preinstalls setuptools 78.1.0 (PYSEC-2025-49, PYSEC-2026-3447).
-        run: pip install --upgrade pip "setuptools>=83"
-      - name: Install CPU torch
-        run: pip install --index-url https://download.pytorch.org/whl/cpu torch==2.14.0 torchvision==0.29.0
-      - run: pip install -e ".[dev]"
+          cache-dependency-path: |
+            pyproject.toml
+            requirements-cpu.txt
+      - name: Install locked CPU runtime
+        run: |
+          python -m pip install --upgrade pip "setuptools>=83"
+          python -m pip install --only-binary=:all: --require-hashes \
+            --find-links https://download.pytorch.org/whl/cpu/torch/ -r requirements-cpu.txt
+      - run: python -m pip install -e ".[dev]"
+      - run: python -m pip check
       # No checkpoints on the runner. The suite must be green regardless.
       - run: pytest --cov=modnet_bg --cov-report=term-missing
 
   audit:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          python-version: "3.12"
-      - name: Upgrade build tooling
-        # The runner preinstalls setuptools 78.1.0 (PYSEC-2025-49, PYSEC-2026-3447).
-        run: pip install --upgrade pip "setuptools>=83"
-      - name: Install CPU torch
-        run: pip install --index-url https://download.pytorch.org/whl/cpu torch==2.14.0 torchvision==0.29.0
-      - run: pip install -e . pip-audit==2.10.1
-      # Audit the frozen environment, so transitive dependencies are covered
-      # too, not just the pins in pyproject.toml. --exclude-editable drops our
-      # own package, which is not on PyPI; auditing the env directly would make
-      # --strict fail on it rather than on a real finding.
-      #
-      # The sed strips PEP 440 local version segments. On Linux the CPU wheel
-      # installs as torch==2.14.0+cpu, and that exact string exists only on
-      # download.pytorch.org -- pip-audit resolves against PyPI and fails to
-      # find it. Advisories are keyed on the upstream version, so 2.14.0 is
-      # both resolvable and the correct thing to audit.
-      - name: Audit dependencies
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.13"
+      - name: Install locked CPU runtime and developer tools
         run: |
-          pip freeze --exclude-editable \
+          python -m pip install --upgrade pip "setuptools>=83"
+          python -m pip install --only-binary=:all: --require-hashes \
+            --find-links https://download.pytorch.org/whl/cpu/torch/ -r requirements-cpu.txt
+          python -m pip install -e ".[dev]"
+      - name: Audit direct and transitive dependencies
+        shell: bash
+        run: |
+          # Skip our own editable package and map torch's +cpu version to
+          # its upstream PyPI version. Audit this exact environment without
+          # resolving the CUDA dependencies of the PyPI torch distribution.
+          python -m pip freeze --all --exclude-editable \
             | sed -E 's/\+[A-Za-z0-9][A-Za-z0-9.]*$//' \
             > /tmp/requirements-audit.txt
-          pip-audit --strict --desc -r /tmp/requirements-audit.txt
+          # Upstream has patched ImageMath in source, but no fixed wheel
+          # exists yet. Review this exception when upgrading Pillow.
+          exceptions=()
+          removal='import PIL._imagingmath as m; Path(m.__file__).unlink()'
+          if grep -Fxiq 'pillow==13.0.0' /tmp/requirements-audit.txt \
+            && grep -q '^pillow==13\.0\.0 ' requirements-cuda.txt \
+            && ! git grep -iE 'ImageMath|_imagingmath' -- 'modnet_bg/*.py' \
+            && grep -Fq "$removal" Dockerfile \
+            && grep -Fq "$removal" Dockerfile.cuda; then
+            echo "::warning::CVE-2026-137940 in Pillow 13.0.0 affects ImageMath. The app never invokes it and the images remove the extension. See https://github.com/advisories/GHSA-rr9w-vmjp-9cg9"
+            exceptions=(--ignore-vuln GHSA-rr9w-vmjp-9cg9)
+          fi
+          pip-audit --strict --desc --disable-pip --no-deps "${exceptions[@]}" -r /tmp/requirements-audit.txt
+          pip-audit --strict --desc --disable-pip --require-hashes "${exceptions[@]}" -r requirements-cuda.txt
 
   images:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - name: Build the CPU image
         run: docker build -t modnet-bgremover:cpu .
       - name: Smoke-test the CPU image
         run: |
-          docker run --rm -d --name bgr -p 8000:8000 -e SECRET_KEY=ci modnet-bgremover:cpu
-          for attempt in $(seq 1 30); do
-            if curl -fsS http://localhost:8000/health; then break; fi
-            sleep 2
-          done
-          curl -fsS http://localhost:8000/health | grep -q '"status":"ok"'
-          curl -fsS http://localhost:8000/api/capabilities | grep -q 'cpu'
-          docker stop bgr
+          docker run -d --name bgr -p 127.0.0.1:8000:8000 modnet-bgremover:cpu
+          trap 'docker logs bgr; docker rm -f bgr' EXIT
+          curl -fsS --retry 90 --retry-delay 2 --retry-all-errors --max-time 5 \
+            http://127.0.0.1:8000/health | grep -q '"status":"ok"'
+          curl -fsS http://127.0.0.1:8000/api/capabilities | grep -q 'cpu'
+      - name: Check the CPU image for high and critical vulnerabilities with fixes
+        run: |
+          # Scan an exported image without granting the scanner Docker socket access.
+          archive="$RUNNER_TEMP/modnet-cpu.tar"
+          trap 'rm -f "$archive"' EXIT
+          docker save -o "$archive" modnet-bgremover:cpu
+          docker run --rm --user "$(id -u):$(id -g)" -e HOME=/tmp \
+            --cap-drop=ALL --security-opt no-new-privileges \
+            -v "$archive:/image.tar:ro" \
+            aquasec/trivy:0.77.0@sha256:6c905f47039ccead7e05e9c452b9a880e02d5a410d7eb6b70fa71fd9f7f54a36 \
+            image --scanners vuln --input /image.tar --severity HIGH,CRITICAL \
+            --ignore-unfixed --exit-code 1
       - name: Build the CUDA image
-        # Built but never run: the runner has no GPU. This catches a broken
-        # Dockerfile, which is the failure mode we can actually check here.
+        # The runner has no GPU, so the CUDA image is built only.
         run: docker build -f Dockerfile.cuda -t modnet-bgremover:cuda .

@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import numpy as np
-from PIL import Image, ImageFilter
+from PIL import Image, ImageFilter, ImageOps
 
 OUTPUT_MODES: tuple[str, ...] = ("transparent", "color", "blur", "image", "matte")
 
@@ -11,8 +11,10 @@ DEFAULT_COLOR: tuple[int, int, int] = (255, 255, 255)
 DEFAULT_BLUR_RADIUS = 24
 
 
-def _as_uint8(values: np.ndarray) -> np.ndarray:
-    return np.clip(np.rint(values), 0, 255).astype(np.uint8)
+def _alpha_bytes(alpha: np.ndarray) -> np.ndarray:
+    values = alpha * 255.0
+    np.rint(values, out=values)
+    return np.clip(values, 0, 255, out=values).astype(np.uint8)
 
 
 def cover_resize(image: np.ndarray, size: tuple[int, int]) -> np.ndarray:
@@ -21,20 +23,25 @@ def cover_resize(image: np.ndarray, size: tuple[int, int]) -> np.ndarray:
     Cover rather than stretch: a background photo should not be squashed
     to the subject's aspect ratio.
     """
+    # Crop in source coordinates. Scaling the entire background first can
+    # allocate an enormous intermediate for opposite aspect ratios.
     target_h, target_w = size
-    src_h, src_w = image.shape[:2]
-    scale = max(target_h / src_h, target_w / src_w)
-    scaled = (max(1, round(src_w * scale)), max(1, round(src_h * scale)))
-
-    resized = np.asarray(Image.fromarray(image).resize(scaled, Image.LANCZOS))
-    top = (resized.shape[0] - target_h) // 2
-    left = (resized.shape[1] - target_w) // 2
-    return resized[top : top + target_h, left : left + target_w]
+    return np.asarray(
+        ImageOps.fit(Image.fromarray(image), (target_w, target_h), Image.Resampling.LANCZOS)
+    )
 
 
 def _blend(rgb: np.ndarray, alpha: np.ndarray, background: np.ndarray) -> np.ndarray:
-    a = alpha[..., None].astype(np.float32)
-    return _as_uint8(rgb.astype(np.float32) * a + background.astype(np.float32) * (1.0 - a))
+    # Keep temporary float buffers bounded even for a full-resolution camera
+    # photo. Each block computes background + alpha * (rgb - background).
+    out = np.empty_like(rgb)
+    for start in range(0, len(rgb), 128):
+        rows = slice(start, start + 128)
+        block = np.subtract(rgb[rows], background[rows], dtype=np.float32)
+        block *= alpha[rows, :, None]
+        block += background[rows]
+        out[rows] = np.rint(block, out=block)
+    return out
 
 
 def composite(
@@ -51,7 +58,7 @@ def composite(
         raise ValueError(f"Unknown output mode {mode!r}. Valid: {list(OUTPUT_MODES)}")
 
     if mode == "matte":
-        return _as_uint8(alpha * 255.0)
+        return _alpha_bytes(alpha)
 
     if mode == "transparent":
         # Straight (unpremultiplied) alpha: the colour channels are the
@@ -59,12 +66,11 @@ def composite(
         # what produced the white halo in the previous implementation.
         out = np.empty((*rgb.shape[:2], 4), dtype=np.uint8)
         out[..., :3] = rgb
-        out[..., 3] = _as_uint8(alpha * 255.0)
+        out[..., 3] = _alpha_bytes(alpha)
         return out
 
     if mode == "color":
-        plate = np.empty_like(rgb)
-        plate[..., :] = np.asarray(color, dtype=np.uint8)
+        plate = np.broadcast_to(np.asarray(color, dtype=np.uint8), rgb.shape)
         return _blend(rgb, alpha, plate)
 
     if mode == "blur":

@@ -16,16 +16,16 @@ from pathlib import Path
 import numpy as np
 import torch
 import torch.nn.functional as F
+from PIL import Image
 
+from .checkpoint import read_checkpoint
 from .models.modnet import MODNet
 
 logger = logging.getLogger(__name__)
 
 REF_SIZE = 512
 STRIDE = 32
-
-_MEAN = 0.5
-_STD = 0.5
+MAX_MODEL_SIDE = 1024
 
 _engine_cache: dict[tuple[str, str], MattingEngine] = {}
 _cache_lock = threading.Lock()
@@ -49,13 +49,16 @@ def target_size(h: int, w: int) -> tuple[int, int]:
     pass-through branch, and 16 - (16 % 32) is 0, which crashes the
     interpolate. The old code had no clamp.
     """
-    if max(h, w) < REF_SIZE or min(h, w) > REF_SIZE:
-        if w >= h:
-            rh, rw = REF_SIZE, int(w / h * REF_SIZE)
-        else:
-            rh, rw = int(h / w * REF_SIZE), REF_SIZE
-    else:
-        rh, rw = h, w
+    short, long = sorted((h, w))
+    if short < 1:
+        raise ValueError("Image dimensions must be positive")
+    # Bound model activations independently of upload pixels. Resizing the
+    # short side of a 1x500 image to 512 would otherwise produce 256,000 columns.
+    rh, rw = h, w
+    if short > REF_SIZE or long < REF_SIZE:
+        rh, rw = h * REF_SIZE // short, w * REF_SIZE // short
+    if max(rh, rw) > MAX_MODEL_SIDE:
+        rh, rw = h * MAX_MODEL_SIDE // long, w * MAX_MODEL_SIDE // long
 
     rh = max(STRIDE, rh - rh % STRIDE)
     rw = max(STRIDE, rw - rw % STRIDE)
@@ -75,11 +78,7 @@ class MattingEngine:
     @classmethod
     def from_checkpoint(cls, weights_path: Path, device: str) -> MattingEngine:
         model = MODNet(backbone_pretrained=False)
-        state = torch.load(weights_path, map_location="cpu", weights_only=True)
-        # Upstream checkpoints were saved from a DataParallel wrapper, so every
-        # key carries a "module." prefix. We do not use DataParallel.
-        state = {k.removeprefix("module."): v for k, v in state.items()}
-        model.load_state_dict(state)
+        model.load_state_dict(read_checkpoint(weights_path, model.state_dict()))
         model.eval()
         model.to(device)
         return cls(model=model, device=device)
@@ -94,33 +93,23 @@ class MattingEngine:
         h, w = rgb.shape[:2]
         th, tw = target_size(h, w)
 
-        # Convert to float32 in numpy first. Arrays that came from Pillow are
-        # read-only, and torch.from_numpy warns about undefined behaviour on
-        # those; the dtype change produces a fresh writable buffer. We needed
-        # the float conversion anyway, so this costs nothing extra.
-        array = np.ascontiguousarray(rgb, dtype=np.float32)
-        tensor = torch.from_numpy(array).permute(2, 0, 1)
-        tensor = (tensor / 255.0 - _MEAN) / _STD
-        tensor = tensor.unsqueeze(0)
-        tensor = F.interpolate(tensor, size=(th, tw), mode="area")
+        # Resize before converting to float. At 50 MP a single full-resolution
+        # float RGB buffer would consume 600 MB, before model activations.
+        small = Image.fromarray(rgb).resize((tw, th), Image.Resampling.BILINEAR)
+        array = np.array(small, dtype=np.float32)
+        tensor = torch.from_numpy(array).permute(2, 0, 1).unsqueeze(0)
+        tensor.div_(127.5).sub_(1)
 
         if self._device == "mps":
-            # Serialise: see _mps_lock. The alpha is detached from the device
-            # inside _forward's caller below, so the lock covers only the GPU
-            # work, not the CPU-side resize.
+            # Copy the small matte back under the same lock as the MPS work.
             with _mps_lock:
-                alpha = self._forward(tensor)
+                alpha = self._forward(tensor).cpu()
         else:
-            alpha = self._forward(tensor)
+            alpha = self._forward(tensor).cpu()
 
-        # Upscale on the CPU, always. mode="area" lowers to adaptive_avg_pool2d,
-        # which on MPS requires the input size to be divisible by the output
-        # size (pytorch#96056); arbitrary source dimensions almost never are.
-        # Moving the small matte first is also cheaper than moving the
-        # full-resolution one back.
-        alpha = alpha.to("cpu")
-        alpha = F.interpolate(alpha, size=(h, w), mode="area")
-        return alpha[0, 0].clamp(0.0, 1.0).float().numpy()
+        # Restore the exact source dimensions on CPU, outside the MPS lock.
+        alpha = F.interpolate(alpha.float(), size=(h, w), mode="bilinear", align_corners=False)
+        return alpha[0, 0].clamp_(0.0, 1.0).numpy()
 
     def _forward(self, tensor: torch.Tensor) -> torch.Tensor:
         with torch.inference_mode():

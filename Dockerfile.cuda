@@ -1,45 +1,32 @@
-# CUDA image, roughly 6GB. Built only via: docker compose --profile cuda build
-FROM nvidia/cuda:12.4.1-runtime-ubuntu22.04
-
-ENV PYTHONUNBUFFERED=1 \
-    PYTHONDONTWRITEBYTECODE=1 \
-    PIP_NO_CACHE_DIR=1 \
-    DEBIAN_FRONTEND=noninteractive \
-    MODNET_DATA_DIR=/data \
-    MODNET_WEIGHTS_DIR=/weights
-
-RUN apt-get update \
- && apt-get install -y --no-install-recommends software-properties-common curl \
- && add-apt-repository -y ppa:deadsnakes/ppa \
- && apt-get update \
- && apt-get install -y --no-install-recommends python3.12 python3.12-venv \
- && rm -rf /var/lib/apt/lists/*
-
-# A venv keeps us off the distro's externally-managed Python.
-RUN python3.12 -m venv /opt/venv
-ENV PATH="/opt/venv/bin:$PATH"
-
+# PyTorch brings its own CUDA runtime libraries. The base supplies driver integration.
+FROM nvidia/cuda:13.2.1-base-ubuntu24.04
+ENV PYTHONUNBUFFERED=1 PYTHONDONTWRITEBYTECODE=1 PIP_NO_CACHE_DIR=1 \
+    MODNET_DATA_DIR=/data MODNET_WEIGHTS_DIR=/weights LC_ALL=C.UTF-8 \
+    OMP_NUM_THREADS=2 MKL_NUM_THREADS=2 PATH="/opt/venv/bin:$PATH"
 WORKDIR /app
-
-# Default index: the CUDA-enabled wheels.
-# setuptools>=83 clears PYSEC-2025-49 and PYSEC-2026-3447, which the
-# base image's preinstalled 78.1.0 carries.
-COPY pyproject.toml ./
-RUN pip install --upgrade pip "setuptools>=83" \
- && pip install torch==2.14.0 torchvision==0.29.0
+RUN apt-get update \
+ && apt-get upgrade -y --no-install-recommends \
+ && apt-get install -y --no-install-recommends python3-venv ca-certificates \
+ && rm -rf /var/lib/apt/lists/* \
+ && python3 -m venv /opt/venv
+COPY requirements-cuda.txt ./
+# Only install runtime wheels and strip the unused ImageMath module as in the CPU image.
+RUN python -m pip install --upgrade pip "setuptools>=83" \
+ && python -m pip install --only-binary=:all: --require-hashes -r requirements-cuda.txt \
+ && python -c "from pathlib import Path; import PIL._imagingmath as m; Path(m.__file__).unlink()" \
+ && python -m pip check \
+ && python -m pip uninstall -y pip
 
 COPY modnet_bg ./modnet_bg
-RUN pip install .
-
 RUN useradd --create-home --uid 10001 appuser \
- && mkdir -p /data /weights \
- && chown -R appuser:appuser /data
+ && install -d -o appuser -g appuser -m 0700 /data /weights
 USER appuser
 
 EXPOSE 8000
+HEALTHCHECK --interval=15s --timeout=5s --start-period=180s --retries=3 \
+  CMD python -c "from urllib.request import urlopen; urlopen('http://127.0.0.1:8000/health', timeout=3).close()"
 
-HEALTHCHECK --interval=30s --timeout=5s --start-period=40s --retries=3 \
-  CMD curl -fsS http://localhost:8000/health || exit 1
-
+# One process owns the in-memory job registry and shares the loaded models.
+ENTRYPOINT ["python", "-m", "modnet_bg.prefetch"]
 CMD ["gunicorn", "--bind", "0.0.0.0:8000", "--workers", "1", "--threads", "8", \
-     "--timeout", "0", "modnet_bg.web:create_app()"]
+     "--timeout", "120", "modnet_bg.web:create_ready_app()"]

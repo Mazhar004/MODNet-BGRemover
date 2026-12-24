@@ -10,22 +10,21 @@ version = "2.0.0"
 description = "Web application for removing image and video backgrounds with MODNet"
 requires-python = ">=3.12"
 dependencies = [
-    "torch==2.14.0",
-    "torchvision==0.29.0",
-    "numpy==2.5.3",
-    "pillow==12.3.0",
-    "imageio-ffmpeg==0.6.0",
+    "torch==2.16.0",
+    "numpy==2.5.5",
+    "pillow==13.0.0",
+    "imageio-ffmpeg==0.8.2",
     "flask==3.1.3",
-    "werkzeug==3.1.8",
-    "flask-sock==0.7.0",
-    "gunicorn==26.2.0",
+    "werkzeug==3.1.9",
+    "flask-sock==1.0.0",
+    "gunicorn==27.0.1",
 ]
 
 [project.optional-dependencies]
 dev = [
-    "pytest==9.1.1",
+    "pytest==9.2.0",
     "pytest-cov==7.1.0",
-    "ruff==0.16.8",
+    "ruff==0.17.8",
     "pip-audit==2.10.1",
 ]
 
@@ -33,7 +32,15 @@ dev = [
 include = ["modnet_bg*"]
 
 [tool.setuptools.package-data]
-"modnet_bg.web" = ["templates/*.html", "static/css/*.css", "static/js/*.js"]
+"modnet_bg.web" = [
+    "templates/*.html",
+    "static/css/*.css",
+    "static/js/*.js",
+    "static/vendor/*",
+    "static/examples/*",
+    "static/fonts/*",
+    "static/*.svg",
+]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
