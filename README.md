@@ -7,10 +7,19 @@ Select **Browser GPU · WebGL** to keep files and camera frames in the browser
 even if processing fails. The standard Docker image supports this without GPU
 passthrough.
 
+![MODNet editor comparing a portrait with its transparent cutout](docs/images/editor.webp)
+
+[See a completed batch](docs/images/batch.webp) · [See live video processing](docs/images/live-preview.webp)
+
+<details>
+<summary>Sample portraits and transparent cutouts</summary>
+
 | Original | MODNet cutout |
 | --- | --- |
 | ![Portrait in the mountains](modnet_bg/web/static/examples/portrait.jpg) | ![Alpine portrait with the background removed](modnet_bg/web/static/examples/portrait.webp) |
 | ![Portrait in sunlight](modnet_bg/web/static/examples/sunny.jpg) | ![Sunlit portrait with the background removed](modnet_bg/web/static/examples/sunny.webp) |
+
+</details>
 
 Try either portrait or the [four-second coastal video](modnet_bg/web/static/examples/coast.mp4)
 directly in the editor. All three samples ship with the app.

@@ -1,13 +1,13 @@
 # Security review of the CPU image
 
-On 24 December 2026 at 10:41 UTC, Trivy 0.77.0 scanned an export of the
-locally built Linux ARM64 `modnet-bgremover:cpu` image with WebGL support.
+On 24 December 2026 at 11:22 UTC, Trivy 0.77.0 scanned an export of the
+locally built Linux ARM64 `modnet-bgremover:cpu` image from commit `ba67c4c`.
 Docker reported the image digest
-`sha256:393ff3431818d60c2531c8d7c6c35d284c3190048cbf2d603b78b100ef78f464`.
+`sha256:8cbc8fd14668abe8ae740ac8cf3a287831986cb64c11ec92a347cbc5623197b2`.
 The exported configuration ID reported by Trivy was
-`sha256:33d350faf659495d80c8f42148ada3604e578deefd19d2c26b657c4da3a46a7e`.
+`sha256:56cfd419d5a650a25041152ed6a6052c84358b4d724c70552a4a7f71732c08ef`.
 The image contained CPython 3.13.18 and Debian 13.8 runtime libraries.
-Trivy downloaded its advisory database for this scan. A separate
+Trivy used the advisory database updated at 07:22 UTC that day. A separate
 `npm audit` of the locked browser dependencies reported no known vulnerabilities.
 
 | Distinct advisory IDs | Critical | High | Medium | Low | Unknown |
