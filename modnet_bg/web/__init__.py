@@ -1,15 +1,16 @@
 """Flask application factory.
 
-Importing and calling create_app() must stay free of model loading:
-gunicorn imports this at boot, and the test suite runs without weights.
-The first request that needs a model pays for it.
+The native server and tests use create_app() for lazy model loading.
+Docker runs create_ready_app() to prepare inference before accepting traffic.
 """
 
 from __future__ import annotations
 
 import logging
+import os
+import threading
 
-from flask import Flask, jsonify
+from flask import Flask, jsonify, request
 
 from ..config import Settings, load_settings
 from ..errors import (
@@ -25,16 +26,33 @@ from ..pipeline import Pipeline
 logger = logging.getLogger(__name__)
 
 
+def create_ready_app() -> Flask:
+    """Docker worker startup. Do not serve traffic with an unusable model."""
+    app = create_app()
+    app.extensions["modnet"]["pipeline"].resolve_engine("auto")
+    return app
+
+
 def create_app(settings: Settings | None = None, pipeline: Pipeline | None = None) -> Flask:
     settings = settings or load_settings()
     app = Flask(__name__)
     app.config.update(
         SECRET_KEY=settings.secret_key,
         MAX_CONTENT_LENGTH=settings.max_upload_bytes,
+        MAX_FORM_PARTS=8,
+        SESSION_COOKIE_NAME="modnet_session",
+        SESSION_COOKIE_SAMESITE="Strict",
+        TRUSTED_HOSTS=os.getenv("MODNET_TRUSTED_HOSTS", "localhost,127.0.0.1,[::1]").split(","),
     )
 
     app.extensions["modnet"] = {
         "settings": settings,
+        # Reserve capacity before multipart decoding. The executor alone has
+        # an unbounded queue, and a queued image can hold a full RGB background.
+        "slots": threading.BoundedSemaphore(settings.max_workers + 2),
+        "archives": threading.BoundedSemaphore(1),
+        "browser_weights": {},
+        "export_lock": threading.Lock(),
         "pipeline": pipeline or Pipeline(settings),
         "registry": JobRegistry(
             max_workers=settings.max_workers, ttl_seconds=settings.job_ttl_seconds
@@ -49,6 +67,43 @@ def create_app(settings: Settings | None = None, pipeline: Pipeline | None = Non
     from .realtime import register_realtime
 
     register_realtime(app)
+
+    @app.before_request
+    def check_origin():
+        # Flask checks Host before routing. Check browser origins separately,
+        # including WebSocket upgrades, which are not protected by CORS.
+        if (
+            request.method not in {"GET", "HEAD", "OPTIONS"}
+            or request.path == "/ws/realtime"
+            or request.endpoint == "api.model"
+        ):
+            origin = request.headers.get("Origin")
+            if request.headers.get("Sec-Fetch-Site") == "cross-site" or (
+                origin is not None and origin != request.host_url.rstrip("/")
+            ):
+                return jsonify(error="Only same-origin requests are allowed."), 403
+        if request.path.startswith("/api/jobs"):
+            app.extensions["modnet"]["registry"].reap()
+
+    @app.after_request
+    def security_headers(response):
+        response.headers.update(
+            {
+                "Content-Security-Policy": (
+                    "default-src 'self'; img-src 'self' blob:; media-src 'self' blob:; "
+                    "connect-src 'self' blob:; worker-src 'self'; "
+                    "frame-ancestors 'none'; base-uri 'none'; object-src 'none'; form-action 'self'"
+                ),
+                "X-Content-Type-Options": "nosniff",
+                "X-Frame-Options": "DENY",
+                "Referrer-Policy": "no-referrer",
+                "Cross-Origin-Resource-Policy": "same-origin",
+                "Permissions-Policy": "camera=(self), microphone=(), geolocation=()",
+            }
+        )
+        if request.endpoint not in {"static", "api.model"}:
+            response.headers["Cache-Control"] = "private, no-store"
+        return response
 
     _register_error_handlers(app)
     return app

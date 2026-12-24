@@ -1,14 +1,14 @@
+# Allow only runtime source and assets into the build context.
+**
+!requirements-cuda.txt
+!requirements-cpu.txt
+!modnet_bg/
+!modnet_bg/**
+**/__pycache__/
+**/*.pyc
+**/*.ckpt
+**/.DS_Store
 .git
-.github
-.venv
 weights
 output
 assets
-docs
-tests
-**/__pycache__
-*.ckpt
-.DS_Store
-.claude-flow
-.swarm
-ruvector.db

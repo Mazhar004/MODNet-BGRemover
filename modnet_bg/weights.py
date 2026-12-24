@@ -1,28 +1,33 @@
-"""Locating and verifying MODNet checkpoints.
-
-Local-first by design. Upstream distributes these weights via Google
-Drive, which serves an HTML interstitial rather than the file, and the
-obvious mirrors do not resolve. So we search directories the operator
-controls and download only when handed an explicit URL. Nothing is ever
-used without matching its pinned SHA-256.
-"""
+"""Resolve local MODNet checkpoints or download and verify missing ones."""
 
 from __future__ import annotations
 
 import hashlib
 import logging
-import os
+import tempfile
+import threading
+import time
 import urllib.parse
 import urllib.request
 from dataclasses import dataclass
+from http.client import HTTPException
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 from .errors import WeightsError
+
+if TYPE_CHECKING:
+    from .config import Settings
 
 logger = logging.getLogger(__name__)
 
 _CHUNK = 1024 * 1024
-_MAX_DOWNLOAD_BYTES = 256 * 1024 * 1024
+_MAX_DOWNLOAD_BYTES = 26_255_603  # Both original checkpoints have this exact length.
+_HUGGING_FACE = (
+    "https://huggingface.co/DavG25/modnet-pretrained-models/resolve/"
+    "903cc06311b3b12071edfa1b42b534e4a31c718a/models"
+)
+_GITHUB = "https://github.com/clibdev/MODNet/releases/download/1.0.0"
 
 
 @dataclass(frozen=True)
@@ -46,61 +51,81 @@ WEIGHTS: dict[str, WeightSpec] = {
 }
 
 
+# Native first use may start multiple jobs before the first download finishes.
+_LOCKS = {key: threading.Lock() for key in WEIGHTS}
+
+
 def sha256_file(path: Path) -> str:
-    digest = hashlib.sha256()
     with path.open("rb") as handle:
-        for chunk in iter(lambda: handle.read(_CHUNK), b""):
-            digest.update(chunk)
-    return digest.hexdigest()
+        return hashlib.file_digest(handle, "sha256").hexdigest()
 
 
 def _verify(path: Path, spec: WeightSpec) -> None:
-    actual = sha256_file(path)
-    if actual != spec.sha256:
+    if path.stat().st_size > _MAX_DOWNLOAD_BYTES or sha256_file(path) != spec.sha256:
         raise WeightsError(
-            f"Checkpoint {path} failed its checksum. "
-            f"Expected {spec.sha256}, got {actual}. Refusing to load it."
+            f"Checkpoint {spec.filename} failed its checksum. "
+            "Remove the damaged file and retry or replace it with the official checkpoint."
         )
 
 
-def _http_get(url: str, dest: Path) -> None:
-    """Stream a URL to dest. Separated out so tests can replace it."""
-    # The URL comes from MODNET_WEIGHTS_URL_*, which an operator sets. Restrict
-    # it to http(s): urllib would otherwise happily honour file:// and copy an
-    # arbitrary local path into the weights cache.
-    scheme = urllib.parse.urlparse(url).scheme.lower()
-    if scheme not in ("http", "https"):
-        raise WeightsError(f"Refusing to fetch weights over {scheme or 'an unknown'} scheme.")
+class _SecureRedirect(urllib.request.HTTPRedirectHandler):
+    """Keep signed CDN redirects on HTTPS as well as the original request."""
 
-    request = urllib.request.Request(url, headers={"User-Agent": "modnet-bgremover"})  # noqa: S310
-    with urllib.request.urlopen(request, timeout=60) as response:  # noqa: S310
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        if urllib.parse.urlsplit(newurl).scheme != "https":
+            raise WeightsError("Refusing a model download redirect outside HTTPS.")
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+def _http_get(url: str, dest: Path) -> None:
+    """Stream a bounded response. URLs can contain private tokens, so never log them."""
+    if urllib.parse.urlsplit(url).scheme != "https":
+        raise WeightsError("Refusing to fetch weights outside HTTPS.")
+
+    deadline = time.monotonic() + 180
+    opener = urllib.request.build_opener(_SecureRedirect())
+    with opener.open(url, timeout=20) as response, dest.open("wb") as handle:
         declared = response.headers.get("Content-Length")
         if declared and int(declared) > _MAX_DOWNLOAD_BYTES:
-            raise WeightsError(f"Refusing to download {declared} bytes from {url}")
-        written = 0
-        with dest.open("wb") as handle:
-            while chunk := response.read(_CHUNK):
-                written += len(chunk)
-                if written > _MAX_DOWNLOAD_BYTES:
-                    raise WeightsError(f"Download from {url} exceeded the size cap")
-                handle.write(chunk)
+            raise WeightsError("Checkpoint download exceeds the size limit.")
+        while chunk := response.read1(_CHUNK):
+            if time.monotonic() > deadline:
+                raise TimeoutError("Checkpoint download timed out")
+            if handle.tell() + len(chunk) > _MAX_DOWNLOAD_BYTES:
+                raise WeightsError("Checkpoint download exceeds the size limit.")
+            handle.write(chunk)
 
 
-def _download(spec: WeightSpec, url: str, cache_dir: Path) -> Path:
-    cache_dir.mkdir(parents=True, exist_ok=True)
+def _download(spec: WeightSpec, urls: tuple[str, ...], cache_dir: Path) -> Path:
+    cache_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
     final = cache_dir / spec.filename
-    partial = cache_dir / f"{spec.filename}.part"
-
-    try:
-        logger.info("Downloading %s", spec.filename)
-        _http_get(url, partial)
-        _verify(partial, spec)
-    except Exception:
-        partial.unlink(missing_ok=True)
-        raise
-
-    partial.replace(final)
-    return final
+    for attempt, url in enumerate(urls, 1):
+        logger.info("Downloading %s (attempt %d/%d)", spec.filename, attempt, len(urls))
+        # A unique file on the same filesystem makes replacement atomic even
+        # when separate containers share a cold cache.
+        with tempfile.NamedTemporaryFile(
+            dir=cache_dir, suffix=".part", delete_on_close=False
+        ) as handle:
+            handle.close()
+            partial = Path(handle.name)
+            try:
+                _http_get(url, partial)
+                _verify(partial, spec)
+            except (OSError, HTTPException, ValueError, WeightsError) as exc:
+                logger.warning("Download of %s failed (%s)", spec.filename, type(exc).__name__)
+                if attempt == len(urls):
+                    if isinstance(exc, WeightsError):
+                        raise
+                    # URL errors may include a signed download URL in the traceback.
+                    raise WeightsError(
+                        f"Could not download {spec.filename}. Check network access or "
+                        "provide the file via MODNET_WEIGHTS_DIR."
+                    ) from None
+                time.sleep(attempt)
+            else:
+                partial.replace(final)
+                return final
+    raise WeightsError("No checkpoint download source configured.")
 
 
 def resolve_weights(
@@ -109,35 +134,42 @@ def resolve_weights(
     search_dirs: list[Path],
     download_url: str | None = None,
     cache_dir: Path | None = None,
+    use_mirrors: bool = False,
 ) -> Path:
-    """Return a verified checkpoint path, downloading only if given a URL."""
+    """Prefer local files. Use only a configured override or explicitly enabled mirrors."""
     spec = WEIGHTS.get(key)
     if spec is None:
         raise WeightsError(f"Unknown checkpoint {key!r}. Known: {sorted(WEIGHTS)}")
 
-    for directory in search_dirs:
-        candidate = Path(directory) / spec.filename
-        if candidate.is_file():
-            _verify(candidate, spec)
-            return candidate
+    with _LOCKS[key]:
+        for directory in search_dirs:
+            candidate = Path(directory) / spec.filename
+            if candidate.is_file():
+                _verify(candidate, spec)
+                return candidate
 
-    if download_url:
-        target = cache_dir or Path(search_dirs[0])
-        return _download(spec, download_url, Path(target))
+        if download_url:
+            urls = (download_url, download_url)
+        elif use_mirrors:
+            urls = (f"{_HUGGING_FACE}/{spec.filename}", f"{_GITHUB}/modnet-{key}.pt")
+        else:
+            raise WeightsError(
+                f"Checkpoint {spec.filename} not found. Place the file in weights/ "
+                "or point MODNET_WEIGHTS_DIR at its directory."
+            )
+        target = cache_dir or (search_dirs[0] if search_dirs else Path.cwd() / "weights")
+        return _download(spec, urls, target)
 
-    searched = ", ".join(str(Path(d)) for d in search_dirs) or "(no directories configured)"
-    raise WeightsError(
-        f"Checkpoint {spec.filename} not found. Searched: {searched}. "
-        f"Place the file in one of those directories, point MODNET_WEIGHTS_DIR at it, "
-        f"or set MODNET_WEIGHTS_URL_{key.upper()} to a direct download URL."
-    )
 
-
-def default_search_dirs() -> list[Path]:
-    """Directories searched when the caller does not specify."""
-    dirs: list[Path] = []
-    configured = os.environ.get("MODNET_WEIGHTS_DIR")
-    if configured:
-        dirs.append(Path(configured))
-    dirs.append(Path.cwd() / "weights")
-    return dirs
+def resolve_checkpoint(settings: Settings, key: str) -> Path:
+    """Shared policy for Docker prefetch and on-demand inference."""
+    try:
+        return resolve_weights(
+            key,
+            search_dirs=settings.weights_search_dirs,
+            cache_dir=settings.weights_cache_dir,
+            download_url=None if settings.offline else settings.weights_urls.get(key),
+            use_mirrors=not settings.offline,
+        )
+    except OSError as exc:
+        raise WeightsError("Cannot access the model cache. Check directory permissions.") from exc

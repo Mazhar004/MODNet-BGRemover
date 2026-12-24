@@ -1,0 +1,12 @@
+{
+  "name": "modnet-browser",
+  "private": true,
+  "scripts": { "build": "node scripts/browser-assets.mjs" },
+  "dependencies": {
+    "@tensorflow/tfjs-backend-webgl": "4.22.0",
+    "@tensorflow/tfjs-core": "4.22.0",
+    "fflate": "0.8.4",
+    "mediabunny": "1.66.8"
+  },
+  "devDependencies": { "esbuild": "0.28.2" }
+}

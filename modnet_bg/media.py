@@ -11,7 +11,7 @@ from dataclasses import dataclass
 from typing import Literal
 
 import numpy as np
-from PIL import Image
+from PIL import Image, ImageOps
 
 from .errors import CorruptMediaError, MediaTooLargeError, UnsupportedMediaError
 
@@ -25,9 +25,9 @@ VIDEO_FORMATS = frozenset({"mp4", "webm", "avi", "mov", "gif"})
 # one-frame GIF is a picture, a sixty-one-frame GIF is a short film.
 ANIMATABLE_FORMATS = frozenset({"gif", "webp", "png"})
 
-# Pillow's own bomb guard is a DecompressionBombWarning by default. We do our
-# own explicit check and raise this ceiling out of the way of it.
-Image.MAX_IMAGE_PIXELS = 64_000_000
+_DECODERS = tuple(fmt.upper() for fmt in IMAGE_FORMATS)
+_ANIMATION_DECODERS = tuple(fmt.upper() for fmt in ANIMATABLE_FORMATS)
+MAX_SIDE = 16_384
 
 
 @dataclass(frozen=True)
@@ -56,7 +56,7 @@ def _match_prefix(data: bytes) -> MediaInfo | None:
 def frame_count(data: bytes) -> int:
     """How many frames an animatable container holds. 1 when unknown."""
     try:
-        with Image.open(io.BytesIO(data)) as probe:
+        with Image.open(io.BytesIO(data), formats=_ANIMATION_DECODERS) as probe:
             return int(getattr(probe, "n_frames", 1))
     except Exception:
         # Not decodable here; load_image() will raise a useful error later.
@@ -65,8 +65,17 @@ def frame_count(data: bytes) -> int:
 
 def _resolve_kind(info: MediaInfo, data: bytes) -> MediaInfo:
     """Promote a multi-frame image container to video."""
-    if info.format in ANIMATABLE_FORMATS and info.kind == "image" and frame_count(data) > 1:
-        return MediaInfo(kind="video", format=info.format)
+    if info.format in ANIMATABLE_FORMATS and info.kind == "image":
+        try:
+            # GIF n_frames scans the entire file; routing needs only a second frame.
+            with Image.open(io.BytesIO(data), formats=(info.format.upper(),)) as probe:
+                if getattr(probe, "is_animated", False):
+                    return MediaInfo(kind="video", format=info.format)
+        except Image.DecompressionBombError as exc:
+            raise MediaTooLargeError("Image dimensions are too large.") from exc
+        except (OSError, SyntaxError, ValueError, EOFError):
+            # load_image reports corrupt files with a consistent error.
+            pass
     return info
 
 
@@ -100,14 +109,20 @@ def sniff(data: bytes) -> MediaInfo:
 def load_image(data: bytes, *, max_pixels: int) -> np.ndarray:
     """Decode an image upload to RGB uint8, guarding against bombs."""
     try:
-        with Image.open(io.BytesIO(data)) as probe:
+        with Image.open(io.BytesIO(data), formats=_DECODERS) as probe:
             width, height = probe.size
+            if max(width, height) > MAX_SIDE:
+                raise MediaTooLargeError(f"Image sides must be at most {MAX_SIDE:,} pixels.")
             if width * height > max_pixels:
                 raise MediaTooLargeError(
                     f"Image is {width}x{height} ({width * height:,} pixels); "
                     f"the limit is {max_pixels:,} pixels."
                 )
-            return np.asarray(probe.convert("RGB"), dtype=np.uint8)
+            ImageOps.exif_transpose(probe, in_place=True)
+            rgb = probe if probe.mode == "RGB" else probe.convert("RGB")
+            return np.asarray(rgb, dtype=np.uint8)
+    except Image.DecompressionBombError as exc:
+        raise MediaTooLargeError("Image dimensions are too large.") from exc
     except MediaTooLargeError:
         raise
     except Exception as exc:
@@ -116,14 +131,8 @@ def load_image(data: bytes, *, max_pixels: int) -> np.ndarray:
 
 def encode_image(array: np.ndarray, fmt: str) -> bytes:
     """Encode an RGB, RGBA, or 2-D grayscale array."""
-    if array.ndim == 2:
-        image = Image.fromarray(array, mode="L")
-    elif array.shape[2] == 4:
-        image = Image.fromarray(array, mode="RGBA")
-    else:
-        image = Image.fromarray(array, mode="RGB")
-
+    image = Image.fromarray(array)
     buffer = io.BytesIO()
-    options = {"optimize": True} if fmt.lower() == "png" else {"quality": 95}
+    options = {"compress_level": 3} if fmt.lower() == "png" else {"quality": 95}
     image.save(buffer, format=fmt.upper(), **options)
     return buffer.getvalue()

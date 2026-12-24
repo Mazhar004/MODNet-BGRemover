@@ -140,3 +140,6 @@ weights/
 agentdb.rvf/
 ruvector.db
 .swarm/
+
+# Browser runtime build dependencies
+node_modules/

@@ -1,36 +1,40 @@
+x-app: &app
+  ports:
+    - "127.0.0.1:${MODNET_PORT:-8080}:8000"
+  environment:
+    - SECRET_KEY
+    - MODNET_DEVICE
+    - MODNET_TRUSTED_HOSTS
+    - MODNET_OFFLINE
+    - MODNET_WEIGHTS_URL_PHOTOGRAPHIC
+    - MODNET_WEIGHTS_URL_WEBCAM
+    - MODNET_MAX_IMAGE_MB
+    - MODNET_MAX_IMAGE_PIXELS
+    - MODNET_MAX_VIDEO_MB
+    - MODNET_MAX_VIDEO_SECONDS
+    - MODNET_MAX_WORKERS
+    - MODNET_JOB_TTL_SECONDS
+  volumes:
+    - models:/weights
+    # Optional, read-only directory for manually supplied checkpoints.
+    - ./weights:/app/weights:ro
+  cap_drop: [ALL]
+  security_opt: ["no-new-privileges:true"]
+  init: true
+
 services:
   web:
-    build:
-      context: .
-      dockerfile: Dockerfile
+    <<: *app
+    build: .
     image: modnet-bgremover:cpu
-    ports:
-      - "8000:8000"
-    environment:
-      MODNET_DEVICE: auto
-      MODNET_WEIGHTS_DIR: /weights
-      SECRET_KEY: ${SECRET_KEY:-change-me-in-production}
-    volumes:
-      # Checkpoints are not baked into the image. Put them here.
-      - ./weights:/weights:ro
-      - results:/data
-    restart: unless-stopped
 
   web-cuda:
+    <<: *app
     profiles: ["cuda"]
     build:
       context: .
       dockerfile: Dockerfile.cuda
     image: modnet-bgremover:cuda
-    ports:
-      - "8000:8000"
-    environment:
-      MODNET_DEVICE: auto
-      MODNET_WEIGHTS_DIR: /weights
-      SECRET_KEY: ${SECRET_KEY:-change-me-in-production}
-    volumes:
-      - ./weights:/weights:ro
-      - results:/data
     deploy:
       resources:
         reservations:
@@ -38,7 +42,6 @@ services:
             - driver: nvidia
               count: all
               capabilities: [gpu]
-    restart: unless-stopped
 
 volumes:
-  results:
+  models:

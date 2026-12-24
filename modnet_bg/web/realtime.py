@@ -20,7 +20,8 @@ from flask import Flask
 from flask_sock import Sock
 from PIL import Image
 
-from ..errors import BGRemoverError
+from ..device import DEVICE_PREFERENCES
+from ..errors import BGRemoverError, WeightsError
 from ..media import encode_image, load_image
 from ..pipeline import Pipeline
 
@@ -60,6 +61,7 @@ def process_frame(pipeline: Pipeline, data: bytes, options: RealtimeOptions) -> 
 
 
 def register_realtime(app: Flask) -> None:
+    app.config["SOCK_SERVER_OPTIONS"] = {"max_message_size": _MAX_FRAME_BYTES}
     sock.init_app(app)
 
     @sock.route("/ws/realtime", app)
@@ -68,26 +70,39 @@ def register_realtime(app: Flask) -> None:
         state = app.extensions["modnet"]
 
         while True:
-            message = ws.receive()
+            message = ws.receive(timeout=60)
             if message is None:
                 return
 
             if isinstance(message, str):
                 try:
-                    payload = json.loads(message)
-                    options = RealtimeOptions(
-                        device=payload.get("device", "auto"),
-                        max_edge=int(payload.get("max_edge", DEFAULT_MAX_EDGE)),
-                    )
+                    payload = json.loads(message) if len(message) <= 1024 else None
+                    if not isinstance(payload, dict):
+                        raise ValueError
+                    device = payload.get("device", "auto")
+                    edge = payload.get("max_edge", DEFAULT_MAX_EDGE)
+                    if (
+                        device not in DEVICE_PREFERENCES
+                        or not isinstance(edge, int)
+                        or not 32 <= edge <= 1024
+                    ):
+                        raise ValueError
+                    options = RealtimeOptions(device=device, max_edge=edge)
                     ws.send(json.dumps({"ready": True}))
-                except (ValueError, TypeError):
+                except (ValueError, TypeError, RecursionError):
                     ws.send(json.dumps({"error": "Malformed options message."}))
                 continue
 
             try:
-                ws.send(process_frame(state["pipeline"], message, options))
+                response = process_frame(state["pipeline"], message, options)
+            except WeightsError:
+                logger.exception("Camera model unavailable")
+                ws.send(json.dumps({"error": "Camera model unavailable. Check the server logs."}))
             except BGRemoverError as exc:
                 ws.send(json.dumps({"error": str(exc)}))
             except Exception:
                 logger.exception("Realtime frame failed")
                 ws.send(json.dumps({"error": "Frame could not be processed."}))
+            else:
+                # Flask-Sock handles clients disconnecting during inference.
+                ws.send(response)

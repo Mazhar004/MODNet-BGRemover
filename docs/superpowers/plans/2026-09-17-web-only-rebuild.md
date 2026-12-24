@@ -3825,7 +3825,7 @@ Then, using the built-in browser at `http://localhost:8000`, confirm each of:
 - Changing **Output** shows and hides exactly the matching option row.
 - Dragging a file onto the drop zone highlights it and adds the name to the queue.
 - Tabbing reaches the drop zone and Enter opens the file picker.
-- Uploading `assets/sample_image/male.jpeg` runs to "Done" and the Download link
+- Uploading `modnet_bg/web/static/examples/portrait.jpg` runs to "Done" and the Download link
   returns a transparent PNG.
 
 - [ ] **Step 8: Commit**
@@ -4003,13 +4003,13 @@ Expected: 18 passed.
 
 - [ ] **Step 6: Verify in a real browser**
 
-With the server running, process `assets/sample_image/female.jpeg` and confirm:
+With the server running, process `modnet_bg/web/static/examples/sunny.jpg` and confirm:
 - The result shows a checkerboard behind the transparent region.
 - Dragging the handle wipes between original and cut-out, and following the
   pointer outside the element does not break the drag.
 - Tab reaches the handle; Arrow keys move it in 2% steps, Shift+Arrow in 10%,
   Home and End jump to the ends.
-- Process `assets/sample_video/sample.mp4` with **Solid colour** and confirm the
+- Process `modnet_bg/web/static/examples/coast.mp4` with **Solid colour** and confirm the
   result plays, is the same size as the source, and is not double-width.
 
 - [ ] **Step 7: Commit**
@@ -4697,7 +4697,7 @@ docker run --rm -d --name bgr-smoke -p 8000:8000 \
 sleep 15
 curl -fsS http://localhost:8000/health
 curl -fsS http://localhost:8000/api/capabilities
-curl -fsS -F "file=@assets/sample_image/male.jpeg" -F "mode=transparent" \
+curl -fsS -F "file=@modnet_bg/web/static/examples/portrait.jpg" -F "mode=transparent" \
   http://localhost:8000/api/jobs
 docker stop bgr-smoke
 ```
